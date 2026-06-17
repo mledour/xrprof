@@ -25,12 +25,11 @@
 // =============================================================================
 // xrprof.h — inline self-profiling for OpenXR layers.   PUBLIC API.
 //
-// STATUS (Phase 2): the CPU path is implemented and works end-to-end (QPC wall
-// time + QueryThreadCycleTime, summed across scopes, one CSV per process). The
-// GPU path is wired into the API but its body is a no-op stub -- attach* /
-// GpuScope compile and do nothing; gpu_ns is left blank in the CSV. Phase 2b
-// fills the GPU inline timer (extracted from the Monitor's utils/gpu_timer.*,
-// in "inject into the caller's command stream" mode -> no D3D12 sandwich floor).
+// STATUS (Phase 2): CPU path + D3D11 inline GPU path implemented and working
+// end-to-end -- QPC wall time + QueryThreadCycleTime summed across scopes; D3D11
+// GPU spans injected into the layer's own command stream (no sandwich floor);
+// one CSV per process. D3D12 GPU is still a stub (attachD3D12 / a D3D12 GpuScope
+// compile and do nothing; gpu_ns stays blank) -- Phase 2b part 3.
 //
 // USAGE (one Probe per session, on the render thread):
 //   m_probe = xrprof::Probe::Create({cfgDir, "XR_APILAYER_..._name", flag});

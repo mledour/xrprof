@@ -24,9 +24,8 @@
 // xrprof.cpp — Probe implementation (Win32). The ONLY translation unit that
 // touches <Windows.h>; everything else is portable C++.
 //
-// Phase 2 status: CPU path complete; GPU path = no-op stubs (Phase 2b extracts
-// the Monitor's gpu_timer in inline mode and fills gpuOpen*/gpuClose +
-// endFrame's GPU drain).
+// Phase 2 status: CPU path + D3D11 inline GPU path complete. D3D12 GPU is still
+// a stub (attachD3D12 / gpuOpenD3D12 are no-ops -- Phase 2b part 3).
 // =============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -34,10 +33,15 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <deque>
 #include <string>
+#include <vector>
 
 #include "xrprof.h"
 #include "csv_sink.h"
+#include "gpu_d3d11.h"
+#include "detail/inline_gpu_timer.h"
+#include "detail/pending.h"
 
 namespace xrprof {
 
@@ -71,7 +75,13 @@ namespace xrprof {
             m_sink.Start(cfg.csvDir / file, m_layerName);
         }
 
-        ~Impl() { m_sink.Stop(); }
+        ~Impl() {
+            // Write out any rows still waiting on a GPU result (blank gpu_ns)
+            // before closing the sink, so a session's last frames aren't lost.
+            detail::flushPendingUnresolved(
+                m_pending, [this](const detail::FrameRow& r) { m_sink.Append(r); });
+            m_sink.Stop();
+        }
 
         std::atomic<bool> m_enabled{false};
         int64_t m_qpcFreq = 0;
@@ -81,6 +91,14 @@ namespace xrprof {
         // per-session frame calls) -> plain members, no atomics needed.
         int64_t m_cpuWallNs = 0;
         uint64_t m_cpuCycles = 0;
+
+        // GPU (inline span). Null until attachD3D11/12 succeeds -> CPU-only.
+        // When present, a row is held in m_pending until its GPU span resolves
+        // (a few frames later), then patched + drained in display_time order.
+        std::unique_ptr<detail::IInlineGpuTimer> m_gpu;
+        bool m_spanThisFrame = false;
+        std::deque<detail::FrameRow> m_pending;
+        std::vector<detail::ResolvedGpuSpan> m_resolved;  // reused scratch, no per-frame alloc
 
         detail::CsvSink m_sink;
     };
@@ -97,7 +115,18 @@ namespace xrprof {
 
     // ---- enable / lifecycle ----------------------------------------------
     void Probe::setEnabled(bool on) {
-        p_->m_enabled.store(on, std::memory_order_relaxed);
+        const bool was = p_->m_enabled.exchange(on, std::memory_order_relaxed);
+        if (on && !was) {
+            // Fresh session: drop stale in-flight GPU spans, held rows, and CPU
+            // accumulators so the new session starts clean.
+            if (p_->m_gpu) {
+                p_->m_gpu->reset();
+            }
+            p_->m_pending.clear();
+            p_->m_spanThisFrame = false;
+            p_->m_cpuWallNs = 0;
+            p_->m_cpuCycles = 0;
+        }
     }
     bool Probe::enabled() const {
         return p_->m_enabled.load(std::memory_order_relaxed);
@@ -123,30 +152,78 @@ namespace xrprof {
 
     // ---- per-frame commit -------------------------------------------------
     void Probe::endFrame(uint64_t displayTime) {
-        if (!p_->m_enabled.load(std::memory_order_relaxed)) return;
+        if (!p_->m_enabled.load(std::memory_order_relaxed)) {
+            p_->m_spanThisFrame = false;  // don't leak a span into a later session
+            return;
+        }
 
         detail::FrameRow row;
         row.display_time = displayTime;
         row.thread_id = GetCurrentThreadId();
         row.cpu_wall_ns = p_->m_cpuWallNs;
         row.cpu_cycles = p_->m_cpuCycles;
-        row.gpu_ns = -1;  // Phase 2b: drain the resolved inline GPU span here.
-
-        p_->m_sink.Append(row);
-
+        row.gpu_ns = -1;  // patched below once the GPU span resolves (if any)
         p_->m_cpuWallNs = 0;
         p_->m_cpuCycles = 0;
+
+        const auto sink = [this](const detail::FrameRow& r) {
+            p_->m_sink.Append(r);
+        };
+
+        // Route the row. With a GPU span in flight, hold it in the pending deque
+        // until its duration resolves; otherwise write straight through. The
+        // middle branch keeps CSV order when a no-span frame follows still-
+        // pending span frames.
+        if (p_->m_gpu && p_->m_spanThisFrame) {
+            p_->m_gpu->commitFrame(displayTime);
+            p_->m_pending.push_back(row);
+        } else if (p_->m_gpu && !p_->m_pending.empty()) {
+            p_->m_pending.push_back(row);
+        } else {
+            sink(row);
+        }
+        p_->m_spanThisFrame = false;
+
+        // Drain GPU spans that resolved since the last frame, patching each onto
+        // its row (matched by display_time) and emitting in order.
+        if (p_->m_gpu) {
+            p_->m_resolved.clear();
+            p_->m_gpu->pollResolved(p_->m_resolved);
+            for (const auto& span : p_->m_resolved) {
+                detail::patchAndDrainPending(
+                    p_->m_pending, span.display_time,
+                    span.valid ? span.gpu_ns : -1, sink);
+            }
+        }
     }
 
-    // ---- GPU: NO-OP STUBS (Phase 2b) -------------------------------------
-    // Phase 2b extracts the Monitor's utils/gpu_timer.* in "inject into the
-    // caller's command stream" mode: gpuOpenD3D11/12 record the open timestamp
-    // on the passed context/list, gpuClose records the close, and endFrame above
-    // drains whatever the GPU has resolved (a few frames late) into gpu_ns.
-    void Probe::attachD3D11(ID3D11Device*) {}
-    void Probe::attachD3D12(ID3D12Device*, ID3D12CommandQueue*) {}
-    void Probe::gpuOpenD3D11(ID3D11DeviceContext*) {}
-    void Probe::gpuOpenD3D12(ID3D12GraphicsCommandList*) {}
-    void Probe::gpuClose() {}
+    // ---- GPU (inline span) -----------------------------------------------
+    // D3D11 implemented; D3D12 still a stub (Phase 2b part 3). Span markers go
+    // into the layer's own command stream (no self-submission -> no D3D12
+    // floor), resolve a few frames late, and endFrame above patches each onto
+    // its row via the pending deque.
+    void Probe::attachD3D11(ID3D11Device* device) {
+        // Build the inline D3D11 timer on the device the layer renders on (app
+        // device, or a private overlay device). Null on failure -> CPU-only
+        // (gpu_ns stays blank). Never throws.
+        p_->m_gpu = detail::MakeD3D11InlineGpuTimer(device);
+    }
+    void Probe::attachD3D12(ID3D12Device*, ID3D12CommandQueue*) {
+        // Phase 2b part 3: D3D12 inline backend.
+    }
+    void Probe::gpuOpenD3D11(ID3D11DeviceContext* ctx) {
+        if (p_->m_gpu && p_->m_enabled.load(std::memory_order_relaxed)) {
+            p_->m_gpu->openSpanD3D11(ctx);
+            p_->m_spanThisFrame = true;
+        }
+    }
+    void Probe::gpuOpenD3D12(ID3D12GraphicsCommandList*) {
+        // Phase 2b part 3.
+    }
+    void Probe::gpuClose() {
+        if (p_->m_gpu && p_->m_spanThisFrame) {
+            p_->m_gpu->closeSpan();
+        }
+    }
 
 } // namespace xrprof
