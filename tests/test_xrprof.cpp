@@ -28,11 +28,15 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <locale>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "detail/frame_row.h"
+#include "detail/gpu_slot_ring.h"
+#include "detail/pending.h"
 #include "detail/spsc_ring.h"
 
 using namespace xrprof::detail;
@@ -109,12 +113,119 @@ static void test_header() {
           std::string::npos);
 }
 
+// ---- GpuSlotRing (in-flight GPU query slots) ------------------------------
+
+static void test_gpu_ring_reserve_peek_consume() {
+    GpuSlotRing<3> r;
+    auto a = r.Reserve(0);  // open-span reserves with a placeholder key
+    CHECK(!a.overwrote_pending);
+    r.SetFrameIndex(a.slot_index, 100);  // endFrame stamps the real display_time
+    std::size_t idx = 999;
+    uint64_t dt = 0;
+    CHECK(r.PeekOldest(idx, dt));
+    CHECK(idx == a.slot_index);
+    CHECK(dt == 100);
+    r.ConsumeOldest();
+    CHECK(!r.PeekOldest(idx, dt));  // empty
+}
+
+static void test_gpu_ring_overwrite_on_full() {
+    GpuSlotRing<3> r;
+    r.Reserve(1);
+    r.Reserve(2);
+    r.Reserve(3);                 // all 3 slots Pending
+    auto ov = r.Reserve(4);       // overwrites the oldest (display_time 1)
+    CHECK(ov.overwrote_pending);
+    std::size_t idx = 0;
+    uint64_t dt = 0;
+    CHECK(r.PeekOldest(idx, dt));
+    CHECK(dt == 2);               // oldest survivor is display_time 2
+}
+
+// ---- pending deque (hold row until its async GPU span resolves) -----------
+
+static void test_pending_patch_and_drain() {
+    std::deque<FrameRow> pend;
+    FrameRow a;
+    a.display_time = 10;
+    a.gpu_ns = -1;
+    FrameRow b;
+    b.display_time = 20;
+    b.gpu_ns = -1;
+    pend.push_back(a);
+    pend.push_back(b);
+    std::vector<FrameRow> out;
+    auto sink = [&](const FrameRow& r) { out.push_back(r); };
+    patchAndDrainPending(pend, 10, 5000, sink);  // resolve display_time 10
+    CHECK(out.size() == 1);
+    CHECK(out[0].display_time == 10);
+    CHECK(out[0].gpu_ns == 5000);     // patched
+    CHECK(pend.size() == 1);          // display_time 20 stays pending
+    CHECK(pend.front().display_time == 20);
+}
+
+static void test_pending_drains_stale_blank() {
+    // Resolve display_time 20 while 10 (older) never resolved: 10 drains blank,
+    // 20 patched.
+    std::deque<FrameRow> pend;
+    FrameRow a;
+    a.display_time = 10;
+    a.gpu_ns = -1;
+    FrameRow b;
+    b.display_time = 20;
+    b.gpu_ns = -1;
+    pend.push_back(a);
+    pend.push_back(b);
+    std::vector<FrameRow> out;
+    auto sink = [&](const FrameRow& r) { out.push_back(r); };
+    patchAndDrainPending(pend, 20, 7000, sink);
+    CHECK(out.size() == 2);
+    CHECK(out[0].display_time == 10);
+    CHECK(out[0].gpu_ns == -1);       // stale -> blank
+    CHECK(out[1].display_time == 20);
+    CHECK(out[1].gpu_ns == 7000);     // patched
+    CHECK(pend.empty());
+}
+
+static void test_pending_future_stops() {
+    // A resolved key OLDER than the front means nothing to drain yet.
+    std::deque<FrameRow> pend;
+    FrameRow a;
+    a.display_time = 10;
+    pend.push_back(a);
+    std::vector<FrameRow> out;
+    auto sink = [&](const FrameRow& r) { out.push_back(r); };
+    patchAndDrainPending(pend, 5, 1, sink);
+    CHECK(out.empty());
+    CHECK(pend.size() == 1);
+}
+
+static void test_flush_unresolved() {
+    std::deque<FrameRow> pend;
+    FrameRow a;
+    a.display_time = 10;
+    a.gpu_ns = -1;
+    pend.push_back(a);
+    std::vector<FrameRow> out;
+    auto sink = [&](const FrameRow& r) { out.push_back(r); };
+    flushPendingUnresolved(pend, sink);
+    CHECK(out.size() == 1);
+    CHECK(out[0].gpu_ns == -1);       // never resolved -> blank
+    CHECK(pend.empty());
+}
+
 int main() {
     test_ring_fifo();
     test_ring_full();
     test_row_gpu_present();
     test_row_gpu_blank();
     test_header();
+    test_gpu_ring_reserve_peek_consume();
+    test_gpu_ring_overwrite_on_full();
+    test_pending_patch_and_drain();
+    test_pending_drains_stale_blank();
+    test_pending_future_stops();
+    test_flush_unresolved();
 
     if (g_failures == 0) {
         std::printf("xrprof tests: ALL PASS\n");
