@@ -15,10 +15,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # so it only builds on Windows. Guarded so `cmake .. && cmake --build .` still
 # builds + runs the pure tests on macOS/Linux CI.
 if(WIN32)
-    add_library(xrprof STATIC src/xrprof.cpp)
+    add_library(xrprof STATIC
+        src/xrprof.cpp
+        src/gpu_d3d11.cpp)
     target_include_directories(xrprof
         PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    # d3d11.lib is resolved when a consumer links this static lib; propagate it.
+    target_link_libraries(xrprof PUBLIC d3d11)
 endif()
 
 # Pure-logic tests: SpscRing + CSV formatting. No Win32/D3D -> build & run
