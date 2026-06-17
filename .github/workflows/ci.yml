@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # Pure-logic tests (SpscRing + CSV formatting). No Win32/D3D -> runs anywhere.
+  linux-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build tests
+        run: cmake --build build --target xrprof_tests
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+  # Compiles the Win32 Probe impl (src/xrprof.cpp: QueryPerformanceCounter +
+  # QueryThreadCycleTime) AND the pure tests. This is the job that validates the
+  # code that can't be compiled on a non-Windows dev machine.
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build (static lib + tests)
+        run: cmake --build build --config Release
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
