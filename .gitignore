@@ -1,0 +1,20 @@
+# Build output
+/build/
+build*/
+out/
+cmake-build-*/
+
+# Visual Studio / MSBuild
+.vs/
+*.user
+*.suo
+*.obj
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.idb
+
+# OS
+.DS_Store
+Thumbs.db
