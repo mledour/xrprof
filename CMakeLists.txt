@@ -17,12 +17,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(WIN32)
     add_library(xrprof STATIC
         src/xrprof.cpp
-        src/gpu_d3d11.cpp)
+        src/gpu_d3d11.cpp
+        src/gpu_d3d12.cpp)
     target_include_directories(xrprof
         PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    # d3d11.lib is resolved when a consumer links this static lib; propagate it.
-    target_link_libraries(xrprof PUBLIC d3d11)
+    # d3d11/d3d12 resolved when a consumer links this static lib; propagate them.
+    target_link_libraries(xrprof PUBLIC d3d11 d3d12)
 endif()
 
 # Pure-logic tests: SpscRing + CSV formatting. No Win32/D3D -> build & run

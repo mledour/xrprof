@@ -24,8 +24,7 @@
 // xrprof.cpp — Probe implementation (Win32). The ONLY translation unit that
 // touches <Windows.h>; everything else is portable C++.
 //
-// Phase 2 status: CPU path + D3D11 inline GPU path complete. D3D12 GPU is still
-// a stub (attachD3D12 / gpuOpenD3D12 are no-ops -- Phase 2b part 3).
+// Phase 2 status: CPU + D3D11 + D3D12 inline GPU paths complete (Phase 2b done).
 // =============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -40,6 +39,7 @@
 #include "xrprof.h"
 #include "csv_sink.h"
 #include "gpu_d3d11.h"
+#include "gpu_d3d12.h"
 #include "detail/inline_gpu_timer.h"
 #include "detail/pending.h"
 
@@ -198,18 +198,20 @@ namespace xrprof {
     }
 
     // ---- GPU (inline span) -----------------------------------------------
-    // D3D11 implemented; D3D12 still a stub (Phase 2b part 3). Span markers go
-    // into the layer's own command stream (no self-submission -> no D3D12
-    // floor), resolve a few frames late, and endFrame above patches each onto
-    // its row via the pending deque.
+    // Both D3D11 and D3D12 implemented. Span markers go into the layer's own
+    // command stream (no self-submission -> no D3D12 sandwich floor), resolve a
+    // few frames late, and endFrame above patches each onto its row via the
+    // pending deque. A backend ignores an open call for the other API.
     void Probe::attachD3D11(ID3D11Device* device) {
-        // Build the inline D3D11 timer on the device the layer renders on (app
+        // Build the inline timer on the device the layer renders on (app
         // device, or a private overlay device). Null on failure -> CPU-only
         // (gpu_ns stays blank). Never throws.
         p_->m_gpu = detail::MakeD3D11InlineGpuTimer(device);
     }
-    void Probe::attachD3D12(ID3D12Device*, ID3D12CommandQueue*) {
-        // Phase 2b part 3: D3D12 inline backend.
+    void Probe::attachD3D12(ID3D12Device* device, ID3D12CommandQueue* queue) {
+        // Build the inline timer on the app's (device, DIRECT queue). Null on
+        // failure (non-DIRECT queue / resource creation) -> CPU-only.
+        p_->m_gpu = detail::MakeD3D12InlineGpuTimer(device, queue);
     }
     void Probe::gpuOpenD3D11(ID3D11DeviceContext* ctx) {
         if (p_->m_gpu && p_->m_enabled.load(std::memory_order_relaxed)) {
@@ -217,8 +219,11 @@ namespace xrprof {
             p_->m_spanThisFrame = true;
         }
     }
-    void Probe::gpuOpenD3D12(ID3D12GraphicsCommandList*) {
-        // Phase 2b part 3.
+    void Probe::gpuOpenD3D12(ID3D12GraphicsCommandList* list) {
+        if (p_->m_gpu && p_->m_enabled.load(std::memory_order_relaxed)) {
+            p_->m_gpu->openSpanD3D12(list);
+            p_->m_spanThisFrame = true;
+        }
     }
     void Probe::gpuClose() {
         if (p_->m_gpu && p_->m_spanThisFrame) {
