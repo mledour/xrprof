@@ -1,8 +1,8 @@
 # xrprof
 
 Inline self-profiling for OpenXR layers. A layer you **own** drops `xrprof` in,
-brackets its own per-frame work, and gets a CSV of how much **CPU** (and, from
-Phase 2b, **GPU**) its own code costs — with no separate process and no merge.
+brackets its own per-frame work, and gets a CSV of how much **CPU and GPU** its
+own code costs — with no separate process and no merge.
 
 It is the inline counterpart to [`OpenXR-Layer-Monitor`](../OpenXR-Layer-Monitor):
 
@@ -13,10 +13,10 @@ It is the inline counterpart to [`OpenXR-Layer-Monitor`](../OpenXR-Layer-Monitor
 | GPU on private device | invisible | visible (you pass it the device) |
 | Output | two CSVs + offline merge | **one CSV, already final** |
 
-> Status: **Phase 2, step 1 — CPU path complete; GPU path is a no-op stub**
-> (`attachD3D11/12`, `GpuScope` compile and do nothing; `gpu_ns` is blank).
-> Step 2 fills the GPU inline timer, extracted from the Monitor's
-> `utils/gpu_timer.*` in "inject into the caller's command stream" mode.
+> Status: **Phase 2 complete — CPU + GPU (D3D11 & D3D12) inline paths working.**
+> GPU spans are injected into the layer's own command stream (no D3D12 sandwich
+> floor) and resolved asynchronously. Vulkan / OpenGL have no GPU backend yet
+> (CPU still works; `gpu_ns` stays blank).
 
 ## Layout
 
@@ -24,11 +24,16 @@ It is the inline counterpart to [`OpenXR-Layer-Monitor`](../OpenXR-Layer-Monitor
 xrprof/
 ├── include/xrprof.h          ← public API (PIMPL; no <Windows.h>/D3D leak)
 ├── src/
-│   ├── xrprof.cpp            ← Probe impl (the ONLY Win32 TU: QPC + cycles)
+│   ├── xrprof.cpp            ← Probe impl (Win32: QPC + cycles + GPU routing)
+│   ├── gpu_d3d11.cpp/.h      ← D3D11 inline GPU span timer
+│   ├── gpu_d3d12.cpp/.h      ← D3D12 inline GPU span timer
 │   ├── csv_sink.h            ← background CSV writer (portable C++)
 │   └── detail/
-│       ├── spsc_ring.h       ← lock-free SPSC ring (pure, tested)
-│       └── frame_row.h       ← CSV schema + formatting (pure, tested)
+│       ├── spsc_ring.h        ← lock-free SPSC ring (pure, tested)
+│       ├── gpu_slot_ring.h    ← in-flight GPU query slots (pure, tested)
+│       ├── pending.h          ← async-GPU hold-and-patch deque (pure, tested)
+│       ├── inline_gpu_timer.h ← GPU backend interface
+│       └── frame_row.h        ← CSV schema + formatting (pure, tested)
 ├── tests/test_xrprof.cpp     ← pure-logic tests (no Win32/D3D)
 └── CMakeLists.txt            ← lib + tests; lib is WIN32-only
 ```
@@ -52,17 +57,25 @@ The pure tests build on any OS. The `xrprof` static lib builds on Windows only
 // session create:
 m_probe = xrprof::Probe::Create({cfgDir, LayerName, m_config.selfProfile});
 
-// around the layer's own per-frame work (multiple scopes per frame are summed,
-// so work that straddles the forward call is handled by one scope each side):
+// optional GPU: attach the device the layer renders on (app device, or a
+// private overlay device), wherever it becomes available:
+m_probe->attachD3D11(device);                 // or attachD3D12(device, queue)
+
+// around the layer's own per-frame work (multiple CpuScopes per frame sum, so
+// work straddling the forward call is handled by one scope each side):
 {
     xrprof::Probe::CpuScope cpu(*m_probe);
-    ... the layer's own code ...
+    xrprof::Probe::GpuScope gpu(*m_probe, ctx);   // D3D11 context / D3D12 cmd list
+    ... the layer's own draws ...
 }
 m_probe->endFrame(frameEndInfo->displayTime);   // once per frame, last
 
 // session destroy:
 m_probe.reset();
 ```
+
+For **D3D12**, submit the command list that carried the `GpuScope` (Execute­Command­Lists)
+**before** calling `endFrame` — `endFrame` signals the fence that gates the readback.
 
 ## CSV output
 
@@ -81,7 +94,8 @@ display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns
 - `cpu_wall_ns` — QPC delta: **latency** the layer adds on the render thread.
 - `cpu_cycles` — `QueryThreadCycleTime` delta: **CPU consumed** (excludes
   blocking/preemption; not convertible to ns — variable clock).
-- `gpu_ns` — inline GPU span; **blank until Phase 2b**.
+- `gpu_ns` — inline GPU span duration (ns); blank if not measured this frame
+  (no GPU backend attached, Vulkan/OpenGL host, or the span was dropped/stale).
 
 ## Distribution
 
