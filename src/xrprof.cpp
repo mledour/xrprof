@@ -91,6 +91,7 @@ namespace xrprof {
         // per-session frame calls) -> plain members, no atomics needed.
         int64_t m_cpuWallNs = 0;
         uint64_t m_cpuCycles = 0;
+        int64_t m_lastEndFrameQpc = 0;  // for frame_interval_ns (wall between endFrames)
 
         // GPU (inline span). Null until attachD3D11/12 succeeds -> CPU-only.
         // When present, a row is held in m_pending until its GPU span resolves
@@ -126,6 +127,7 @@ namespace xrprof {
             p_->m_spanThisFrame = false;
             p_->m_cpuWallNs = 0;
             p_->m_cpuCycles = 0;
+            p_->m_lastEndFrameQpc = 0;
         }
     }
     bool Probe::enabled() const {
@@ -165,6 +167,16 @@ namespace xrprof {
         row.gpu_ns = -1;  // patched below once the GPU span resolves (if any)
         p_->m_cpuWallNs = 0;
         p_->m_cpuCycles = 0;
+
+        // Frame interval = wall between consecutive endFrames (the % denominator
+        // for the stats footer). 0 on the first frame / after an overlay gap ->
+        // excluded from the % aggregates.
+        const int64_t nowQpc = sampleQpc();
+        if (p_->m_lastEndFrameQpc > 0 && nowQpc > p_->m_lastEndFrameQpc) {
+            row.frame_interval_ns =
+                qpcDeltaToNs(nowQpc - p_->m_lastEndFrameQpc, p_->m_qpcFreq);
+        }
+        p_->m_lastEndFrameQpc = nowQpc;
 
         const auto sink = [this](const detail::FrameRow& r) {
             p_->m_sink.Append(r);

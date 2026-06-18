@@ -38,6 +38,7 @@
 #include "detail/gpu_slot_ring.h"
 #include "detail/pending.h"
 #include "detail/spsc_ring.h"
+#include "detail/stats.h"
 
 using namespace xrprof::detail;
 
@@ -90,7 +91,8 @@ static void test_row_gpu_present() {
     r.cpu_wall_ns = 5000;
     r.cpu_cycles = 99999;
     r.gpu_ns = 7000;
-    CHECK(rowStr(r) == "1234567,42,5000,99999,7000\n");
+    r.frame_interval_ns = 8000;
+    CHECK(rowStr(r) == "1234567,42,5000,99999,7000,8000\n");
 }
 
 static void test_row_gpu_blank() {
@@ -100,7 +102,7 @@ static void test_row_gpu_blank() {
     r.cpu_wall_ns = 3;
     r.cpu_cycles = 4;
     r.gpu_ns = -1;  // not measured this frame
-    CHECK(rowStr(r) == "1,2,3,4,\n");
+    CHECK(rowStr(r) == "1,2,3,4,,0\n");  // blank gpu column, frame_interval=0
 }
 
 static void test_header() {
@@ -109,8 +111,8 @@ static void test_header() {
     writeCsvHeader(os, "XR_APILAYER_X");
     const std::string h = os.str();
     CHECK(h.find("# layer=XR_APILAYER_X\n") != std::string::npos);
-    CHECK(h.find("display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns\n") !=
-          std::string::npos);
+    CHECK(h.find("display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns,"
+                 "frame_interval_ns\n") != std::string::npos);
 }
 
 // ---- GpuSlotRing (in-flight GPU query slots) ------------------------------
@@ -214,6 +216,59 @@ static void test_flush_unresolved() {
     CHECK(pend.empty());
 }
 
+// ---- Stats footer ---------------------------------------------------------
+
+static void test_stats_empty() {
+    Stats st;
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    st.writeFooter(os);
+    CHECK(os.str().empty());  // no rows -> no footer
+}
+
+static void test_stats_footer() {
+    Stats st;
+    FrameRow a;
+    a.cpu_wall_ns = 1'000'000;          // 1 ms
+    a.gpu_ns = 2'000'000;               // 2 ms
+    a.frame_interval_ns = 10'000'000;   // 10 ms -> cpu 10%, gpu 20%
+    FrameRow b;
+    b.cpu_wall_ns = 3'000'000;          // 3 ms
+    b.gpu_ns = -1;                      // no GPU this frame
+    b.frame_interval_ns = 10'000'000;   // -> cpu 30%
+    st.add(a);
+    st.add(b);
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    st.writeFooter(os);
+    const std::string f = os.str();
+    CHECK(f.find("# frame_count=2\n") != std::string::npos);
+    CHECK(f.find("# target_cpu_ms_mean=2.0000\n") != std::string::npos);   // (1+3)/2
+    CHECK(f.find("# target_cpu_ms_min=1.0000\n") != std::string::npos);
+    CHECK(f.find("# target_cpu_ms_max=3.0000\n") != std::string::npos);
+    CHECK(f.find("# target_cpu_pct_mean=20.0000%\n") != std::string::npos); // (10+30)/2
+    CHECK(f.find("# target_cpu_pct_max=30.0000%\n") != std::string::npos);
+    CHECK(f.find("# gpu_frame_count=1\n") != std::string::npos);            // only a
+    CHECK(f.find("# target_gpu_ms_mean=2.0000\n") != std::string::npos);
+    CHECK(f.find("# target_gpu_pct_mean=20.0000%\n") != std::string::npos); // 2/10
+}
+
+static void test_stats_first_frame_excluded_from_pct() {
+    Stats st;
+    FrameRow a;
+    a.cpu_wall_ns = 5'000'000;   // 5 ms
+    a.frame_interval_ns = 0;     // unknown interval -> excluded from cpu_pct
+    st.add(a);
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    st.writeFooter(os);
+    const std::string f = os.str();
+    CHECK(f.find("# frame_count=1\n") != std::string::npos);
+    CHECK(f.find("# target_cpu_ms_mean=5.0000\n") != std::string::npos);
+    CHECK(f.find("target_cpu_pct_mean") == std::string::npos);  // no valid interval
+    CHECK(f.find("# gpu_frame_count=0\n") != std::string::npos);
+}
+
 int main() {
     test_ring_fifo();
     test_ring_full();
@@ -226,6 +281,9 @@ int main() {
     test_pending_drains_stale_blank();
     test_pending_future_stops();
     test_flush_unresolved();
+    test_stats_empty();
+    test_stats_footer();
+    test_stats_first_frame_excluded_from_pct();
 
     if (g_failures == 0) {
         std::printf("xrprof tests: ALL PASS\n");
