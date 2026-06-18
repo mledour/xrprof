@@ -68,7 +68,9 @@ m_probe->attachD3D11(device);                 // or attachD3D12(device, queue)
     xrprof::Probe::GpuScope gpu(*m_probe, ctx);   // D3D11 context / D3D12 cmd list
     ... the layer's own draws ...
 }
-m_probe->endFrame(frameEndInfo->displayTime);   // once per frame, last
+// once per frame, last. The 2nd arg is the % denominator: pass the XR predicted
+// display period (gap-free); omit it to fall back to wall time between calls.
+m_probe->endFrame(frameEndInfo->displayTime, frameState.predictedDisplayPeriod);
 
 // session destroy:
 m_probe.reset();
@@ -82,7 +84,8 @@ For **D3D12**, submit the command list that carried the `GpuScope` (Execute­Com
 Written by a background thread to (CLAUDE.md: never outside `localAppData`):
 
 ```
-<csvDir>/xrprof-<layerName>-<pid>.csv
+<csvDir>/xrprof-<layerName>-<pid>.csv          first session in the process
+<csvDir>/xrprof-<layerName>-<pid>-s<n>.csv     subsequent sessions (n = 1, 2, …)
 ```
 
 ```
