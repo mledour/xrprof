@@ -52,6 +52,7 @@
 
 #include "detail/frame_row.h"
 #include "detail/spsc_ring.h"
+#include "detail/stats.h"
 
 namespace xrprof::detail {
 
@@ -132,7 +133,10 @@ namespace xrprof::detail {
                 return true;
             };
             const auto writeOne = [&](const FrameRow& r) {
-                if (ensureOpen()) writeCsvRow(stream, r);
+                if (ensureOpen()) {
+                    writeCsvRow(stream, r);
+                    m_stats.add(r);  // fold into the footer aggregate
+                }
             };
 
             FrameRow row{};
@@ -151,6 +155,11 @@ namespace xrprof::detail {
                     // Pop and the m_running flip.
                     while (m_ring.Pop(row)) {
                         writeOne(row);
+                    }
+                    // Aggregate footer (only if rows were written -> stream open;
+                    // never opens an empty file just for the footer).
+                    if (stream.is_open()) {
+                        m_stats.writeFooter(stream);
                     }
                     const uint64_t drops = Dropped();
                     if (drops > 0 && ensureOpen()) {
@@ -177,6 +186,7 @@ namespace xrprof::detail {
         std::filesystem::path m_path;
         std::string m_layerName;
         SpscRing<FrameRow, kRingSize> m_ring;
+        Stats m_stats;  // writer-thread only; folded per row, emitted at Stop
     };
 
 } // namespace xrprof::detail

@@ -88,7 +88,14 @@ Written by a background thread to (CLAUDE.md: never outside `localAppData`):
 ```
 # xrprof v1
 # layer=XR_APILAYER_MLEDOUR_...
-display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns
+display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns,frame_interval_ns
+   ... one row per measured frame ...
+# frame_count=1842
+# target_cpu_ms_mean=0.0123        (+ _min / _max)
+# target_cpu_pct_mean=0.1110%      (+ _min / _max)
+# gpu_frame_count=1839
+# target_gpu_ms_mean=0.0840        (+ _min / _max)
+# target_gpu_pct_mean=0.7560%      (+ _min / _max)
 ```
 
 - `cpu_wall_ns` — QPC delta: **latency** the layer adds on the render thread.
@@ -96,6 +103,13 @@ display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns
   blocking/preemption; not convertible to ns — variable clock).
 - `gpu_ns` — inline GPU span duration (ns); blank if not measured this frame
   (no GPU backend attached, Vulkan/OpenGL host, or the span was dropped/stale).
+- `frame_interval_ns` — wall between consecutive frames; the denominator for the
+  `_pct` stats. 0 on the first frame / after a gap (then excluded from `_pct`).
+
+A **stats footer** (`# ...` lines) is appended at session end — the same figures
+as the Monitor's merged-CSV header, but at the **bottom**: xrprof streams rows
+to disk, so the aggregate is only complete at `Stop`. `_pct` = cost ÷
+`frame_interval_ns`; `gpu_frame_count` counts only frames with a resolved GPU span.
 
 ## Distribution
 

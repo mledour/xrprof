@@ -43,6 +43,8 @@ namespace xrprof::detail {
         int64_t cpu_wall_ns = 0;     // sum of CpuScope QPC deltas (latency added)
         uint64_t cpu_cycles = 0;     // sum of CpuScope thread-cycle deltas (CPU consumed)
         int64_t gpu_ns = -1;         // <0 => not measured this frame (blank column)
+        int64_t frame_interval_ns = 0;  // wall between consecutive endFrames; 0 = unknown
+                                        // (first frame / overlay gap) -> excluded from % stats
     };
 
     // The sink imbues std::locale::classic() before calling these, so a host
@@ -54,17 +56,17 @@ namespace xrprof::detail {
           << "# cpu_wall_ns = QueryPerformanceCounter delta, ns (latency the layer added)\n"
           << "# cpu_cycles  = QueryThreadCycleTime delta (CPU consumed; NOT convertible to ns)\n"
           << "# gpu_ns      = inline GPU span, ns; blank = not measured this frame\n"
-          << "display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns\n";
+          << "# frame_interval_ns = wall between consecutive frames; denominator for the % stats\n"
+          << "display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns,frame_interval_ns\n";
     }
 
     inline void writeCsvRow(std::ostream& s, const FrameRow& r) {
         s << r.display_time << ',' << r.thread_id << ',' << r.cpu_wall_ns << ','
           << r.cpu_cycles << ',';
-        if (r.gpu_ns < 0) {
-            s << '\n';  // blank gpu column
-        } else {
-            s << r.gpu_ns << '\n';
+        if (r.gpu_ns >= 0) {
+            s << r.gpu_ns;  // else: blank gpu column
         }
+        s << ',' << r.frame_interval_ns << '\n';
     }
 
 } // namespace xrprof::detail
