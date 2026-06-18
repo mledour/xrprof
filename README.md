@@ -106,10 +106,13 @@ display_time,thread_id,cpu_wall_ns,cpu_cycles,gpu_ns,frame_interval_ns
 - `frame_interval_ns` — wall between consecutive frames; the denominator for the
   `_pct` stats. 0 on the first frame / after a gap (then excluded from `_pct`).
 
-A **stats footer** (`# ...` lines) is appended at session end — the same figures
-as the Monitor's merged-CSV header, but at the **bottom**: xrprof streams rows
-to disk, so the aggregate is only complete at `Stop`. `_pct` = cost ÷
-`frame_interval_ns`; `gpu_frame_count` counts only frames with a resolved GPU span.
+A **stats footer** (`# ...` lines) sits at the bottom — the same figures as the
+Monitor's merged-CSV header. It's **rewritten live at the end of the file on each
+flush** (the writer seeks back over the previous footer; EOF only grows, so no
+truncation is needed), so it stays current and **survives a hard process kill**
+(Ctrl+C / window close → ExitProcess, no clean shutdown) — it isn't only written
+at session end. `_pct` = cost ÷ `frame_interval_ns`; `gpu_frame_count` counts only
+frames with a resolved GPU span.
 
 ## Distribution
 

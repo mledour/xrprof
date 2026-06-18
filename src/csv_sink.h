@@ -49,6 +49,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "detail/frame_row.h"
 #include "detail/spsc_ring.h"
@@ -118,6 +119,7 @@ namespace xrprof::detail {
         void Run() {
             std::ofstream stream;
             bool openFailed = false;
+            std::streamoff footerPos = 0;  // byte offset where the footer begins
             const auto ensureOpen = [&]() -> bool {
                 if (stream.is_open()) return true;
                 if (openFailed) return false;
@@ -130,42 +132,38 @@ namespace xrprof::detail {
                 }
                 stream.imbue(std::locale::classic());
                 writeCsvHeader(stream, m_layerName);
+                footerPos = static_cast<std::streamoff>(stream.tellp());
                 return true;
             };
-            const auto writeOne = [&](const FrameRow& r) {
-                if (ensureOpen()) {
-                    writeCsvRow(stream, r);
-                    m_stats.add(r);  // fold into the footer aggregate
+            // Drain the ring into a batch, then rewrite the footer at EOF.
+            // Keeping the footer LIVE on disk (not only at Stop) means a hard
+            // process kill -- Ctrl+C / window close -> ExitProcess, no static
+            // dtors, no Stop -- still leaves a current footer in the file.
+            // appendRowsAndFooter seeks back over the old footer; EOF only grows,
+            // so no truncation is ever needed.
+            std::vector<FrameRow> batch;
+            const auto drainBatch = [&]() {
+                batch.clear();
+                FrameRow row{};
+                while (m_ring.Pop(row)) {
+                    batch.push_back(row);
                 }
+                if (batch.empty() || !ensureOpen()) {
+                    return;
+                }
+                appendRowsAndFooter(stream, footerPos, batch, m_stats);
+                stream.flush();
             };
 
-            FrameRow row{};
             while (true) {
-                bool drainedAny = false;
-                while (m_ring.Pop(row)) {
-                    writeOne(row);
-                    drainedAny = true;
-                }
-                if (drainedAny && stream.is_open()) {
-                    stream.flush();
-                }
+                drainBatch();
 
                 if (!m_running.load(std::memory_order_acquire)) {
-                    // Final drain: the producer may have pushed between our last
-                    // Pop and the m_running flip.
-                    while (m_ring.Pop(row)) {
-                        writeOne(row);
-                    }
-                    // Aggregate footer (only if rows were written -> stream open;
-                    // never opens an empty file just for the footer).
-                    if (stream.is_open()) {
-                        m_stats.writeFooter(stream);
-                    }
+                    drainBatch();  // final (producer may have pushed at the flip)
                     const uint64_t drops = Dropped();
-                    if (drops > 0 && ensureOpen()) {
+                    if (drops > 0 && stream.is_open()) {
+                        // One-time at clean Stop, after the (live) footer.
                         stream << "# session_end dropped_queue_full=" << drops << "\n";
-                    }
-                    if (stream.is_open()) {
                         stream.flush();
                     }
                     return;

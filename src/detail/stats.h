@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <ostream>
+#include <vector>
 
 #include "frame_row.h"
 
@@ -131,5 +132,29 @@ namespace xrprof::detail {
         Agg m_gpuMs;
         Agg m_gpuPct;
     };
+
+    // Append a batch of rows, then (re)write the footer at the END of `s`,
+    // keeping the footer at EOF. Seeks back over the previous footer so the new
+    // rows overwrite it, then writes a fresh footer. EOF only grows (a non-empty
+    // batch is longer than any footer-length change), so no truncation/padding
+    // is ever needed -- the footer stays present + current at EOF even when a
+    // hard process kill (Ctrl+C / window close -> ExitProcess) skips the clean
+    // Stop. `footerPos` is the byte offset where the footer begins; the caller
+    // sets it just-after-the-header and this updates it in place. Requires `s`
+    // opened in BINARY mode so '\n' is one byte and the offsets stay exact.
+    inline void appendRowsAndFooter(std::ostream& s, std::streamoff& footerPos,
+                                    const std::vector<FrameRow>& rows,
+                                    Stats& stats) {
+        if (rows.empty()) {
+            return;  // nothing new -> leave the existing footer untouched
+        }
+        s.seekp(footerPos);
+        for (const auto& r : rows) {
+            writeCsvRow(s, r);
+            stats.add(r);
+        }
+        footerPos = static_cast<std::streamoff>(s.tellp());
+        stats.writeFooter(s);
+    }
 
 } // namespace xrprof::detail

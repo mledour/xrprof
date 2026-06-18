@@ -269,6 +269,38 @@ static void test_stats_first_frame_excluded_from_pct() {
     CHECK(f.find("# gpu_frame_count=0\n") != std::string::npos);
 }
 
+static void test_footer_live_rewrite() {
+    // Two batches: batch 2 seeks back over batch 1's footer, appends its row,
+    // and rewrites the footer. Final content must be header + BOTH rows + exactly
+    // ONE footer (counting both) -- no stale bytes from the overwritten footer.
+    std::ostringstream os;
+    os.imbue(std::locale::classic());
+    writeCsvHeader(os, "L");
+    std::streamoff footerPos = static_cast<std::streamoff>(os.tellp());
+    Stats st;
+
+    FrameRow a;
+    a.display_time = 1;
+    a.cpu_wall_ns = 1'000'000;
+    a.frame_interval_ns = 10'000'000;
+    appendRowsAndFooter(os, footerPos, std::vector<FrameRow>{a}, st);
+
+    FrameRow b;
+    b.display_time = 2;
+    b.cpu_wall_ns = 3'000'000;
+    b.frame_interval_ns = 10'000'000;
+    appendRowsAndFooter(os, footerPos, std::vector<FrameRow>{b}, st);
+
+    const std::string out = os.str();
+    CHECK(out.find("1,0,1000000,0,,10000000\n") != std::string::npos);  // row a survives
+    CHECK(out.find("2,0,3000000,0,,10000000\n") != std::string::npos);  // row b present
+    CHECK(out.find("# frame_count=2\n") != std::string::npos);          // footer counts both
+    const auto fc = out.find("# frame_count=");
+    CHECK(fc != std::string::npos);
+    CHECK(out.find("# frame_count=", fc + 1) == std::string::npos);     // exactly one footer
+    CHECK(out.find("2,0,3000000,0,,10000000\n") < fc);                  // footer after the rows
+}
+
 int main() {
     test_ring_fifo();
     test_ring_full();
@@ -284,6 +316,7 @@ int main() {
     test_stats_empty();
     test_stats_footer();
     test_stats_first_frame_excluded_from_pct();
+    test_footer_live_rewrite();
 
     if (g_failures == 0) {
         std::printf("xrprof tests: ALL PASS\n");
