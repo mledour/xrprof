@@ -1,7 +1,11 @@
 name: ci
 
 on:
+  # push only on main, pull_request for everything else, so each commit builds
+  # exactly ONCE. With a bare `push:` + `pull_request:`, a push to a branch that
+  # has an open PR fires BOTH events -> duplicate runs.
   push:
+    branches: [main]
   pull_request:
 
 jobs:
