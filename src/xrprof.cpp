@@ -46,6 +46,11 @@
 namespace xrprof {
 
     namespace {
+        // Per-process session counter -> a unique CSV filename per Probe so
+        // sequential sessions in one process don't truncate each other's file
+        // (review #3). First session (0) gets no suffix; later ones get -s<n>.
+        std::atomic<uint64_t> g_sessionCounter{0};
+
         // QPC delta ticks -> ns, split so (delta * 1e9) never overflows int64
         // for any realistic interval (same trick as the Monitor / XrTelemetry).
         int64_t qpcDeltaToNs(int64_t ticks, int64_t freq) {
@@ -67,11 +72,21 @@ namespace xrprof {
             QueryPerformanceFrequency(&f);
             m_qpcFreq = f.QuadPart;
 
-            // <csvDir>/xrprof-<layerName>-<pid>.csv -- layer name + PID keep two
-            // instrumented layers in one process (and concurrent processes) from
-            // colliding. The sink lazy-opens, so a disabled run writes nothing.
-            const std::string file = "xrprof-" + cfg.layerName + "-" +
-                                     std::to_string(GetCurrentProcessId()) + ".csv";
+            // <csvDir>/xrprof-<layerName>-<pid>[-s<n>].csv -- layer name + PID keep
+            // two instrumented layers in one process (and concurrent processes)
+            // from colliding; the per-process session counter -s<n> (n>0) keeps
+            // SEQUENTIAL sessions in one process from truncating each other (review
+            // #3 -- each Probe lazy-opens with trunc). The first session has no
+            // suffix so the common single-session name stays clean. The sink
+            // lazy-opens, so a disabled run writes nothing.
+            const uint64_t session =
+                g_sessionCounter.fetch_add(1, std::memory_order_relaxed);
+            std::string file = "xrprof-" + cfg.layerName + "-" +
+                               std::to_string(GetCurrentProcessId());
+            if (session > 0) {
+                file += "-s" + std::to_string(session);
+            }
+            file += ".csv";
             m_sink.Start(cfg.csvDir / file, m_layerName);
         }
 
@@ -153,7 +168,7 @@ namespace xrprof {
     }
 
     // ---- per-frame commit -------------------------------------------------
-    void Probe::endFrame(uint64_t displayTime) {
+    void Probe::endFrame(uint64_t displayTime, int64_t frameIntervalNs) {
         if (!p_->m_enabled.load(std::memory_order_relaxed)) {
             p_->m_spanThisFrame = false;  // don't leak a span into a later session
             return;
@@ -168,15 +183,21 @@ namespace xrprof {
         p_->m_cpuWallNs = 0;
         p_->m_cpuCycles = 0;
 
-        // Frame interval = wall between consecutive endFrames (the % denominator
-        // for the stats footer). 0 on the first frame / after an overlay gap ->
-        // excluded from the % aggregates.
-        const int64_t nowQpc = sampleQpc();
-        if (p_->m_lastEndFrameQpc > 0 && nowQpc > p_->m_lastEndFrameQpc) {
-            row.frame_interval_ns =
-                qpcDeltaToNs(nowQpc - p_->m_lastEndFrameQpc, p_->m_qpcFreq);
+        // Frame interval = the % denominator for the stats footer. Prefer the
+        // caller-supplied value (the XR predicted display period -- gap-free, so
+        // the % is right even when the layer measures intermittently, review #4).
+        // Fall back to the wall between consecutive endFrames (inflated across
+        // gaps); 0 on the first frame -> excluded from the % aggregates.
+        if (frameIntervalNs > 0) {
+            row.frame_interval_ns = frameIntervalNs;
+        } else {
+            const int64_t nowQpc = sampleQpc();
+            if (p_->m_lastEndFrameQpc > 0 && nowQpc > p_->m_lastEndFrameQpc) {
+                row.frame_interval_ns =
+                    qpcDeltaToNs(nowQpc - p_->m_lastEndFrameQpc, p_->m_qpcFreq);
+            }
+            p_->m_lastEndFrameQpc = nowQpc;
         }
-        p_->m_lastEndFrameQpc = nowQpc;
 
         const auto sink = [this](const detail::FrameRow& r) {
             p_->m_sink.Append(r);

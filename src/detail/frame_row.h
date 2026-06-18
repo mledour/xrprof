@@ -43,8 +43,10 @@ namespace xrprof::detail {
         int64_t cpu_wall_ns = 0;     // sum of CpuScope QPC deltas (latency added)
         uint64_t cpu_cycles = 0;     // sum of CpuScope thread-cycle deltas (CPU consumed)
         int64_t gpu_ns = -1;         // <0 => not measured this frame (blank column)
-        int64_t frame_interval_ns = 0;  // wall between consecutive endFrames; 0 = unknown
-                                        // (first frame / overlay gap) -> excluded from % stats
+        int64_t frame_interval_ns = 0;  // % denominator: the caller's frame period
+                                        // (XR predicted period) if given to endFrame,
+                                        // else the wall between endFrames; 0 = unknown
+                                        // (first frame) -> excluded from the % stats
     };
 
     // The sink imbues std::locale::classic() before calling these, so a host

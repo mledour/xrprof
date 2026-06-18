@@ -94,10 +94,16 @@ namespace xrprof {
         void setEnabled(bool);
         bool enabled() const;
 
-        // Commit this frame's row (sum of all CpuScopes since the last call,
-        // plus the GPU span once Phase 2b lands) keyed on displayTime, and drain
-        // any resolved GPU result. No-op when disabled. Call once per frame, last.
-        void endFrame(uint64_t displayTime);
+        // Commit this frame's row (sum of all CpuScopes since the last call + the
+        // resolved GPU span) keyed on displayTime, and drain resolved GPU results.
+        // No-op when disabled. Call once per frame, last.
+        //
+        // frameIntervalNs is the % denominator for the stats footer. Pass the XR
+        // predicted display period (XrFrameState::predictedDisplayPeriod) when you
+        // have it -- it's gap-free, so the % stays correct even when the layer
+        // measures intermittently. Leave 0 (default) to fall back to the wall time
+        // between consecutive endFrame calls (inflated across gaps -> understated %).
+        void endFrame(uint64_t displayTime, int64_t frameIntervalNs = 0);
 
         // ---- per-frame measurement scopes (RAII) --------------------------
         //
